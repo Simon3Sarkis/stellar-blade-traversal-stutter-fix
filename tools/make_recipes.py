@@ -45,6 +45,23 @@ def stage_and_cbs(code):
                 if toks[j] < 64: top = max(top, toks[j] + 1)
             i += ln
         return toks[0] >> 16, top
+    # DXIL (shader model 6): stage from the DXIL part, constant buffers from PSV0's resource table
+    stage = None; top = None
+    for c in range(nchunks):
+        off = struct.unpack_from("<I", code, 32 + c * 4)[0]
+        tag = code[off:off + 4]; d = code[off + 8:off + 8 + struct.unpack_from("<I", code, off + 4)[0]]
+        if tag == b"DXIL": stage = struct.unpack_from("<I", d, 0)[0] >> 16
+        elif tag == b"PSV0":
+            p = 4 + struct.unpack_from("<I", d, 0)[0]
+            count = struct.unpack_from("<I", d, p)[0]; p += 4; top = 0
+            if count:
+                es = struct.unpack_from("<I", d, p)[0]; p += 4
+                for i in range(count):
+                    ty, sp, lo, hi = struct.unpack_from("<4I", d, p + i * es)
+                    if ty != 2: continue
+                    hi = lo if hi == 0xFFFFFFFF else hi
+                    if hi < 64: top = max(top, hi + 1)
+    if stage is not None and top is not None: return stage, top
     return -1, 0
 
 

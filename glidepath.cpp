@@ -71,6 +71,10 @@
 //  of the game from a recipe file ([Shaders] Ahead, AheadCompute; pso.cpp), render
 //  targets in the pool ([Fix] SuballocateRenderTargets), frame timing from the
 //  kernel's present calls when DXGI's Present is taken over.
+//  0.5.1 (Stellar Blade, Unreal Engine 4): Engine.ini goes to WindowsNoEditor when
+//  the game has never run yet (UE4 paks); compute guessing reads DXIL shaders too;
+//  [Advanced] CacheCores (off by default) keeps the game on a Ryzen X3D's V-Cache die;
+//  thread counts follow the processors the game may use.
 //
 //  Logging (glidepath.ini), ordered by detail as in Mouse Fix: 1 = what
 //  was hooked and any errors, then quiet. 2 = also a HITCH line per slow
@@ -117,7 +121,7 @@ static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), log
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.5.0";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
+static const char* MOD_VERSION = "0.5.1";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else
@@ -833,6 +837,49 @@ static void Log2(const char* fmt, ...)
 {
     if (g_cfg.logging < 2 || !g_files.logPath[0]) return;
     va_list ap; va_start(ap, fmt); LogWriteAt(-1, fmt, ap); va_end(ap);
+}
+
+// GLIDEPATH: [Advanced] CacheCores - on a CPU whose cores don't all share the same size of
+// L3 cache (Ryzen X3D with two dies: one die has the 3D V-Cache), keep the game on the cores
+// with the larger L3. AMD's driver does this only for programs it recognizes as games; a game
+// it didn't recognize ran spread over both dies (Galactic Racer, 2026-12-02).
+static void KeepOnCacheCores(const char* ini)
+{
+    if (!GetPrivateProfileIntA("Advanced", "CacheCores", 0, ini)) { Log("CPU: CacheCores = 0 - Windows picks the cores"); return; }
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationCache, NULL, &len);
+    if (!len) return;
+    BYTE* buf = (BYTE*)malloc(len);
+    if (!buf) return;
+    if (!GetLogicalProcessorInformationEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) { free(buf); return; }
+    DWORD bigSize = 0, smallSize = 0xFFFFFFFF; GROUP_AFFINITY big = {}; int l3s = 0;
+    for (DWORD off = 0; off < len; )
+    {
+        auto* e = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+        if (e->Relationship == RelationCache && e->Cache.Level == 3)
+        {
+            ++l3s;
+            if (e->Cache.CacheSize > bigSize) { bigSize = e->Cache.CacheSize; big = e->Cache.GroupMask; }
+            if (e->Cache.CacheSize < smallSize) smallSize = e->Cache.CacheSize;
+        }
+        off += e->Size;
+    }
+    free(buf);
+    if (l3s < 2 || bigSize == smallSize) { Log("CPU: all cores share the same size of L3 cache - CacheCores has nothing to do"); return; }
+
+    // A hard affinity, not CPU sets: CPU sets are only a preference, and while AMD's driver has
+    // the V-Cache cores parked (it does for programs it doesn't know as games) Windows ran the
+    // threads on the other die anyway (tested 2026-12-02). Threads the game later pins to a core
+    // outside these just keep the process's cores (Windows refuses such a mask).
+    DWORD_PTR procMask = 0, sysMask = 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask);
+    DWORD_PTR want = (DWORD_PTR)big.Mask & sysMask;
+    WORD groups = GetActiveProcessorGroupCount();
+    if (groups > 1 || !want) { Log("CPU: CacheCores - more than one processor group, left to Windows"); return; }
+    if (!SetProcessAffinityMask(GetCurrentProcess(), want)) { Log("CPU: CacheCores - setting the cores failed (error %lu)", GetLastError()); return; }
+    int n = 0; for (DWORD_PTR m = want; m; m &= m - 1) ++n;
+    Log("CPU: game kept on the cores with the larger L3 cache (%lu MB against %lu MB): %d logical processors, mask 0x%llX ([Advanced] CacheCores)",
+        bigSize >> 20, smallSize >> 20, n, (unsigned long long)want);
 }
 
 #include "frostbite.h"   // type records, memory scans, live settings objects
@@ -5734,6 +5781,7 @@ static DWORD WINAPI InitThread(LPVOID)
             cpu, si.dwNumberOfProcessors, ms.ullTotalPhys / 1073741824.0, ms.ullAvailPhys / 1073741824.0,
             win, ver[0] ? ", " : "", ver);
     }
+    KeepOnCacheCores(g_files.iniPath);
     // GLIDEPATH: loaded as version.dll (proxy.cpp); the Engine.ini step ran in DllMain
     Log("%s", g_ueSummary[0] ? g_ueSummary : "UE: (nothing done)");
     {   // GLIDEPATH: the pipeline recorder reads its file now, before the game's device exists

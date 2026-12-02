@@ -1539,11 +1539,59 @@ static int ShaderStageAndCbs(const BYTE* code, size_t size, int* cbs)
         *cbs = top;
         return stage;
     }
-    return -1;
+    // DXIL (shader model 6): the stage from the DXIL part's program header (same layout as
+    // SHEX's version token), the constant buffers from the PSV0 part's resource table
+    // (Stellar Blade, 2026-12-02: cb count -> root signature holds for all 13,709 compute
+    // pipelines, as in the DXBC games).
+    int stage = -1, top = -1;
+    for (UINT32 c = 0; c < chunks && 32 + c * 4 + 4 <= size; ++c)
+    {
+        UINT32 off = *(const UINT32*)(code + 32 + c * 4);
+        if ((size_t)off + 12 > size) return -1;
+        UINT32 cc = *(const UINT32*)(code + off), len = *(const UINT32*)(code + off + 4);
+        if ((size_t)off + 8 + len > size) return -1;
+        const BYTE* d = code + off + 8;
+        if (cc == CC_DXIL && len >= 4) stage = (int)(*(const UINT32*)d >> 16);
+        else if (cc == 0x30565350 && len >= 8)                 // 'PSV0'
+        {
+            UINT32 rs = *(const UINT32*)d;
+            size_t p = 4 + (size_t)rs;
+            if (p + 4 > len) return -1;
+            UINT32 count = *(const UINT32*)(d + p); p += 4;
+            top = 0;
+            if (count)
+            {
+                if (p + 4 > len) return -1;
+                UINT32 es = *(const UINT32*)(d + p); p += 4;
+                if (es < 16 || p + (size_t)count * es > len) return -1;
+                for (UINT32 i = 0; i < count; ++i)
+                {
+                    const UINT32* e = (const UINT32*)(d + p + (size_t)i * es);   // type, space, lower, upper
+                    if (e[0] != 2) continue;                                       // CBV
+                    UINT32 hi = e[3] == 0xFFFFFFFFu ? e[2] : e[3];
+                    if (hi < 64 && (int)hi + 1 > top) top = (int)hi + 1;
+                }
+            }
+        }
+    }
+    if (stage < 0 || top < 0) return -1;
+    *cbs = top;
+    return stage;
 }
 
 static SRWLOCK s_triedLock = SRWLOCK_INIT;
 static std::unordered_set<UINT64> s_tried;   // (address ^ digest) already tried and failed: not again every pass
+
+// The processors this process may run on - fewer than the machine's when [Advanced] CacheCores
+// keeps the game on one die. Thread counts come from this: 30 compile threads plus 30 build
+// threads on 16 processors held up Stellar Blade's startup for 60 s (2026-12-02).
+static DWORD UsableProcessors(DWORD all)
+{
+    DWORD_PTR proc = 0, sys = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) || !proc) return all;
+    DWORD n = 0; for (DWORD_PTR m = proc; m; m &= m - 1) ++n;
+    return n < all ? n : all;
+}
 
 static bool SafeCopy(BYTE* dst, const BYTE* src, size_t n)
 {
@@ -1854,7 +1902,10 @@ static DWORD WINAPI AheadScanThread(LPVOID)
                  s_aheadBuilt, s_aheadHad, s_aheadFailed);
             if (!s_aheadCompute) break;
         }
-        if (complete && AheadSecs() > activeUntil) Sleep(2000);
+        // Gentle too when nothing new has turned up for a while: recipes can list shaders of
+        // places not loaded yet, so they may never all turn up.
+        bool quiet = (complete || idle >= 25) && AheadSecs() > activeUntil;
+        if (quiet) Sleep(2000);
         LARGE_INTEGER a; QueryPerformanceCounter(&a);
         // the working set: [0] = number of entries, then one word a page (page number << 12 | flags)
         for (int tries = 0; tries < 4; ++tries)
@@ -1901,7 +1952,7 @@ static DWORD WINAPI AheadScanThread(LPVOID)
         // In play (the recipes' shaders all found, nothing new turning up) the scan goes gently: two
         // threads at the lowest priority. Eight at full pace took the game's worst frame from 11 to
         // 16-25 ms (Khazan, 2026-12-01).
-        bool gentle = complete && AheadSecs() > activeUntil;
+        bool gentle = quiet;
         int nThreads = gentle && s_aheadScanThreads > 2 ? 2 : s_aheadScanThreads;
         InterlockedExchange(&s_scanGentle, gentle ? 1 : 0);
         InterlockedExchange(&s_scanBusy, nThreads);
@@ -1924,7 +1975,7 @@ static DWORD WINAPI AheadScanThread(LPVOID)
         // Fast only while unrecorded shaders are turning up. Listing the working set holds the process's
         // memory lock for ~80 ms, and any game thread that page-faults meanwhile waits: with the fast pace
         // kept up whenever memory moved (always, in play) frames of 40-90 ms came back (Khazan, 2026-12-01).
-        if (s_guessShaders != lastGuess || lastMB < 0) activeUntil = AheadSecs() + 5;
+        if (s_guessShaders != lastGuess || lastMB < 0 || idle == 0) activeUntil = AheadSecs() + 5;
         lastGuess = s_guessShaders; lastMB = mb;
         Sleep(complete ? 200 : idle >= 60 ? 1000 : 200);
     }
@@ -1965,7 +2016,7 @@ static void AheadInit(const char* ini, const char* dir)
     if (s_aheadScanThreads < 1 || s_aheadScanThreads > 32) s_aheadScanThreads = 8;
     if (s_aheadThreads <= 0 || s_aheadThreads > 64)
     {
-        SYSTEM_INFO si; GetSystemInfo(&si);
+        SYSTEM_INFO si; GetSystemInfo(&si); si.dwNumberOfProcessors = UsableProcessors(si.dwNumberOfProcessors);
         s_aheadThreads = (int)si.dwNumberOfProcessors - 2;
         if (s_aheadThreads < 4) s_aheadThreads = 4;
         if (s_aheadThreads > 32) s_aheadThreads = 32;
@@ -2068,7 +2119,7 @@ void PsoInit(const char* ini, const char* dir)
         // default: every logical processor but two, 4-32 - the game's own pipeline work
         // used ~35 threads at startup in Galactic Racer; with 16 a cold first run kept
         // stand-ins compiling for up to 40 s (2026-11-30)
-        SYSTEM_INFO si; GetSystemInfo(&si);
+        SYSTEM_INFO si; GetSystemInfo(&si); si.dwNumberOfProcessors = UsableProcessors(si.dwNumberOfProcessors);
         s_asyncThreads = (int)si.dwNumberOfProcessors - 2;
         if (s_asyncThreads < 4) s_asyncThreads = 4;
         if (s_asyncThreads > 32) s_asyncThreads = 32;
