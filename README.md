@@ -34,6 +34,17 @@ What's left (see "Known limits") is mostly the game's own work, not shaders.
 
 Tested on one PC so far. Reports from other hardware are welcome - attach `glidepath.log`.
 
+## Two downloads
+
+- **Full** (`stellar-blade-stutter-fix`): everything described below - the memory fix, render
+  targets pooled, shaders recorded, preloaded and built ahead, engine settings.
+- **Traversal only** (`stellar-blade-traversal-only`): just the GPU memory fix from Ishimura
+  Patch (the Dead Space remake fix), with everything Glidepath adds switched off. Same DLL,
+  different `glidepath.ini` (`profiles/StellarBlade-TraversalOnly.ini`). Use it if the full
+  version gives you trouble - some players report GPU usage stuck at 100% and low fps after
+  the pause menu, which is not reproduced or explained yet - or if you only want the
+  traversal fix. Its README.txt says how to switch over from the full version.
+
 ## Install
 
 1. Download the latest release.
