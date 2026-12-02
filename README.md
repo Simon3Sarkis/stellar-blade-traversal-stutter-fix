@@ -9,11 +9,17 @@ Unofficial fan-made fix. Not affiliated with or endorsed by SHIFT UP, Sony Inter
 Entertainment or Epic Games.
 
 Reduces the stutter in Stellar Blade (PC, DirectX 12, Unreal Engine 4): the shader compile
-hitches while playing, and part of the hitching when the game creates hundreds of new GPU
-resources in one frame as it streams in an area.
+hitches - from the first launch, by building the game's shaders ahead of time - and part of
+the hitching when the game creates hundreds of new GPU resources in one frame as it streams
+in an area.
 
 ## Results (RTX 4090, Ryzen 9 9950X3D, one PC)
 
+- **0.5.2, cold first boot** (driver shader cache emptied, nothing recorded): 25,321 of the
+  25,361 shaders the recipe file lists were found in the game's memory and 15,266 pipelines
+  built ahead of the game; the rest the game built itself during its first loading. After
+  that loading, no frame had a shader compile in it. Opening the pause menu and changing
+  outfits caused no slowdown.
 - **First session, cold** (driver shader cache emptied, nothing recorded): the game asked
   for about 25,300 shader pipelines; 10,306 of those needed mid-play got a stand-in and
   were compiled in the background, all ready within 0.4 s. Apart from loading, no hitch
@@ -31,17 +37,22 @@ Tested on one PC so far. Reports from other hardware are welcome - attach `glide
 ## Install
 
 1. Download the latest release.
-2. Copy `winmm.dll` and `glidepath.ini` into `StellarBlade\SB\Binaries\Win64\`
-   (the folder with `SB-Win64-Shipping.exe`).
-3. Play. The first session records the game's shaders (stand-ins cover the ones not built
-   yet); from the second session they are preloaded. `glidepath.log` in the same folder
-   shows what was applied.
+2. Copy `version.dll`, `glidepath.ini` and `glidepath_recipes.bin` into
+   `StellarBlade\SB\Binaries\Win64\` (the folder with `SB-Win64-Shipping.exe`).
+3. Play. `glidepath.log` in the same folder shows what was applied.
+
+**Updating from 0.5.1:** delete the old `winmm.dll` of this fix first (0.5.1 was a
+`winmm.dll`). Two different versions of the fix in one folder would both run.
+
+**With CPS or another mod that is a `winmm.dll`:** keep theirs - this fix is a
+`version.dll` now. The same file also works as `winmm.dll`, `dinput8.dll` or `dxgi.dll` if
+`version.dll` is taken; only the first copy the game loads runs.
 
 The first launch's loading takes longer than later ones: the game builds thousands of
 shader pipelines there.
 
-**Uninstall:** delete `winmm.dll`, `glidepath.ini` and `glidepath_pipelines.bin` from that
-folder. If `%LOCALAPPDATA%\SB\Saved\Config\WindowsNoEditor\Engine.ini` has a block ending in
+**Uninstall:** delete `version.dll`, `glidepath.ini`, `glidepath_recipes.bin` and
+`glidepath_pipelines.bin` from that folder. If `%LOCALAPPDATA%\SB\Saved\Config\WindowsNoEditor\Engine.ini` has a block ending in
 `; --- end of Glidepath's settings ---`, delete that block.
 
 Remove other stutter fixes first: SCSKiller installs a `d3d12.dll` in the same folder and
@@ -60,6 +71,13 @@ also holds pipelines - two tools doing that at once isn't tested.
 
 ## How it works
 
+- **Building ahead from a recipe file** (new in 0.5.2, as in the Lies of P and Khazan
+  versions): `glidepath_recipes.bin` lists the pipelines the game is known to ask for -
+  their settings and the hashes of their shaders, none of the game's shader code. While the
+  game loads, the fix finds those shaders in the game's own memory (including the copies
+  Unreal keeps compressed until first use) and builds each pipeline in the background
+  before the game asks for it. Compute pipelines no recipe lists are built from the compute
+  shaders found in memory.
 - **Shader recording and preloading**: every shader pipeline the game builds is recorded in
   `glidepath_pipelines.bin` (beside the DLL, around 250 MB). At the next launch the
   recorded ones are built in the background, and when the game asks for one that already
@@ -69,8 +87,9 @@ also holds pipelines - two tools doing that at once isn't tested.
 - **GPU memory suballocation** (from Ishimura Patch): the game's GPU memory requests -
   render targets and depth buffers included - are carved out of a few large blocks made
   ahead of time, instead of each one being a slow round trip to Windows and the driver.
-  The blocks may take up to 40% of the graphics memory Windows gives the game, and none is
-  added once the card is at 90% of its budget.
+  Both GPU pools together may take up to 30% of the graphics memory Windows gives the game
+  (about 3.3 GB on a 12 GB card), none is added once the card is at 80% of its budget, and
+  blocks that stay empty for 10 seconds go back to Windows (0.5.2).
 - **Engine settings at every launch**: the fix writes a few settings into the game's
   `Engine.ini` (in `%LOCALAPPDATA%\SB\Saved\Config\WindowsNoEditor`) before the engine
   reads it: NVIDIA Aftermath crash tracking off, smoother level and texture streaming.
@@ -87,10 +106,11 @@ Nothing in the game's files or code is modified. The fix hooks only Direct3D 12.
   for it.
 - **Area loads.** The biggest frames (up to about 1 s) come when the game makes 1,000+ GPU
   resources at once while an area loads, much of it its own work.
-- **Building shaders ahead** (`[Shaders] Ahead`, as in the Lies of P and Khazan versions)
-  is in the code but off: no recipe file ships for Stellar Blade. In a test it found
-  almost every shader in the game's memory, but the cold first session above felt
-  smoother.
+- **Game updates.** `glidepath_recipes.bin` was made with the game's
+  `SB-Win64-Shipping.exe` of 365,620,224 bytes. With another version of the game the file is
+  not used (the log says so) until a new one is released; everything else keeps working.
+- **Entering the game:** for about 10 seconds after the first load, frames of 40-375 ms
+  while the area streams in (1,000+ GPU resources at once) - the game's own work.
 - **`[Advanced] CacheCores`** (off): keeps the game on a Ryzen X3D's V-Cache die. With it
   on, the game's first loading took much longer (half the cores for its shader building);
   one test session with it on also crashed with a GPU error whose cause wasn't found.
@@ -99,7 +119,7 @@ Nothing in the game's files or code is modified. The fix hooks only Direct3D 12.
 
 Everything is in `glidepath.ini`. **F9** switches the memory fix on and off while playing
 (rising chime = on), **F8** marks a stutter in the log.
-`[Shaders] Async = 0` turns the stand-ins off; `[Shaders] Preload = 0` turns the shader
+`[Shaders] Ahead = 0` turns building ahead off; `[Shaders] Async = 0` turns the stand-ins off; `[Shaders] Preload = 0` turns the shader
 preloading off (recording carries on); `[Fix] SuballocateRenderTargets = 0` leaves render
 targets to the game.
 
@@ -139,6 +159,13 @@ Marked `GLIDEPATH` in the source.
   never been started yet; compute guessing reads DXIL (shader model 6) shaders too;
   `[Advanced] CacheCores` (off by default); the fix's thread counts follow the processors
   the game may use; the memory scan for building ahead slows down when nothing new turns up.
+- 0.5.2: building ahead from a recipe file on, with the file in the download; loads as
+  `version.dll`, `winmm.dll`, `dinput8.dll` or `dxgi.dll` (only the first copy loaded runs),
+  so it works next to CPS; less VRAM held (from the RESIDENT EVIL 4 version 0.4.4: one cap of
+  30% of the budget for both GPU pools, no growing above 80%, blocks empty for 10 s go back,
+  the zero-filled pool stops growing while mostly dead space) and 512 MB made at startup
+  instead of 2 GB - a player on a 12 GB card reported the GPU at 100% and single-digit fps
+  after changing outfits in the pause menu.
 
 ## Credits
 
