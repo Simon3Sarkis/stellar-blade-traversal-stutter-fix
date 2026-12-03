@@ -123,7 +123,7 @@ static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), log
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.5.2";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
+static const char* MOD_VERSION = "0.5.5";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else
@@ -1129,6 +1129,7 @@ static PFN_CPL  o_CPL;  static PFN_CCA  o_CCA;  static PFN_CRS o_CRS;
 void    PsoSetLog(void (*fn)(const char*, ...));
 void    PsoInit(const char* ini, const char* dir);
 void    PsoDeviceReady(ID3D12Device* dev, PFN_CPS oCPS, PFN_CRS oCRS);
+void    PsoGameQueueReady();
 HRESULT PsoCreateStream(ID3D12Device* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** pp, PFN_CPS orig);
 HRESULT PsoCreateRootSignature(ID3D12Device* d, UINT node, const void* blob, SIZE_T len, REFIID riid, void** pp, PFN_CRS orig);
 
@@ -1150,17 +1151,91 @@ static void PsoDone(LONGLONG t0)
     for (LONG64 m = g_pso.frameLongest; d > m; m = g_pso.frameLongest)
         if (InterlockedCompareExchange64(&g_pso.frameLongest, d, m) == m) break;
 }
+// GLIDEPATH: [Shaders] ClassicCalls - pipelines made with CreateGraphicsPipelineState /
+// CreateComputePipelineState (RE Engine compute/classic calls, Wild Hearts, etc.) are
+// rewritten as the same pipeline in stream form and go through PsoCreateStream, so they are
+// recorded, preloaded, held and scouted like CreatePipelineState ones.
+template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE T, typename I> struct alignas(void*) GpSub { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type; I inner; };
+struct GpStream
+{
+    alignas(void*) BYTE buf[1024]; size_t n = 0; bool ok = true;
+    template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE T, typename I> void Add(const I& v)
+    {
+        GpSub<T, I> s; s.type = T; s.inner = v;
+        if (n + sizeof(s) > sizeof(buf)) { ok = false; return; }
+        memcpy(buf + n, &s, sizeof(s)); n += sizeof(s);
+    }
+};
+static int g_classicCalls = -1;
+static bool ClassicCalls()
+{
+    if (g_classicCalls < 0) g_classicCalls = GetPrivateProfileIntA("Shaders", "ClassicCalls", 1, g_files.iniPath) ? 1 : 0;
+    return g_classicCalls == 1 && o_CPS;
+}
 static HRESULT STDMETHODCALLTYPE h_CGPS(ID3D12Device* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp)
 {
     LONGLONG t0 = Now();
-    HRESULT hr = o_CGPS(d, desc, riid, pp);
+    HRESULT hr;
+    if (desc && ClassicCalls())
+    {
+        GpStream s;
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE>(desc->pRootSignature);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS>(desc->VS);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS>(desc->PS);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS>(desc->DS);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS>(desc->HS);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS>(desc->GS);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT>(desc->StreamOutput);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND>(desc->BlendState);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK>(desc->SampleMask);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER>(desc->RasterizerState);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL>(desc->DepthStencilState);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT>(desc->InputLayout);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE>(desc->IBStripCutValue);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY>(desc->PrimitiveTopologyType);
+        D3D12_RT_FORMAT_ARRAY rt = {}; rt.NumRenderTargets = desc->NumRenderTargets;
+        for (int i = 0; i < 8; ++i) rt.RTFormats[i] = desc->RTVFormats[i];
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS>(rt);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT>(desc->DSVFormat);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC>(desc->SampleDesc);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK>(desc->NodeMask);
+        if (desc->CachedPSO.pCachedBlob && desc->CachedPSO.CachedBlobSizeInBytes)
+            s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO>(desc->CachedPSO);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS>(desc->Flags);
+        D3D12_PIPELINE_STATE_STREAM_DESC sd = { s.n, s.buf };
+        hr = s.ok ? PsoCreateStream(d, &sd, riid, pp, o_CPS) : o_CGPS(d, desc, riid, pp);
+        if (FAILED(hr) && hr != DXGI_ERROR_DEVICE_REMOVED && s.ok)
+        {
+            static volatile LONG warned; if (!InterlockedExchange(&warned, 1)) Log("SHADERS: a graphics pipeline in stream form failed (0x%08lX) - made the game's way", (unsigned long)hr);
+            hr = o_CGPS(d, desc, riid, pp);
+        }
+    }
+    else hr = o_CGPS(d, desc, riid, pp);
     PsoDone(t0);
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE h_CCPS(ID3D12Device* d, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp)
 {
     LONGLONG t0 = Now();
-    HRESULT hr = o_CCPS(d, desc, riid, pp);
+    HRESULT hr;
+    if (desc && ClassicCalls())
+    {
+        GpStream s;
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE>(desc->pRootSignature);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS>(desc->CS);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK>(desc->NodeMask);
+        if (desc->CachedPSO.pCachedBlob && desc->CachedPSO.CachedBlobSizeInBytes)
+            s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO>(desc->CachedPSO);
+        s.Add<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS>(desc->Flags);
+        D3D12_PIPELINE_STATE_STREAM_DESC sd = { s.n, s.buf };
+        hr = s.ok ? PsoCreateStream(d, &sd, riid, pp, o_CPS) : o_CCPS(d, desc, riid, pp);
+        if (FAILED(hr) && hr != DXGI_ERROR_DEVICE_REMOVED && s.ok)
+        {
+            static volatile LONG warned; if (!InterlockedExchange(&warned, 1)) Log("SHADERS: a compute pipeline in stream form failed (0x%08lX) - made the game's way", (unsigned long)hr);
+            hr = o_CCPS(d, desc, riid, pp);
+        }
+    }
+    else hr = o_CCPS(d, desc, riid, pp);
     PsoDone(t0);
     return hr;
 }
@@ -1321,6 +1396,7 @@ struct SubPool
     SubBlock*        blocks[SUB_MAX_BLOCKS];
     volatile LONG    count;
     volatile LONG64  totalPages, freePages;
+    SRWLOCK          growLock;   // serializes synchronous SubGrow so bursts never stampede multiple blocks at once
 };
 // The game's live queues per device, from the queue watchers.
 struct DeviceQueues { ID3D12Device* dev; LONG live; };
@@ -1377,11 +1453,14 @@ static int SubAutoPoolMB()
         return 4096;
     }
     int budget = (int)(m.Budget >> 20);
-    int mb = (int)(budget * SUB_AUTO_SHARE);
+    // Keep 8-12 GB cards conservative (30%); give 16 GB (40%) and 20+ GB (50%) room so DEFAULT
+    // doesn't cap out mid-playtime. The 80% / 85% budget guard and 10 s empty-block return still apply.
+    double share = budget > 18432 ? 0.50 : budget > 12288 ? 0.40 : SUB_AUTO_SHARE;
+    int mb = (int)(budget * share);
     if (mb < SUB_AUTO_MIN_MB) mb = SUB_AUTO_MIN_MB;
     if (mb > SUB_AUTO_MAX_MB) mb = SUB_AUTO_MAX_MB;
     _snprintf_s(g_autoPoolNote, sizeof(g_autoPoolNote), _TRUNCATE, "%d MB = %.0f%% of a %d MB budget (%d-%d MB)",
-                mb, SUB_AUTO_SHARE * 100, budget, SUB_AUTO_MIN_MB, SUB_AUTO_MAX_MB);
+                mb, share * 100, budget, SUB_AUTO_MIN_MB, SUB_AUTO_MAX_MB);
     return mb;
 }
 
@@ -1389,6 +1468,10 @@ static void SubSetupPools()
 {
     int totalMaxMB = g_cfg.maxPoolMB ? g_cfg.maxPoolMB : SubAutoPoolMB();   // both GPU pools together
     int defaultMaxMB = g_cfg.subZeroed ? totalMaxMB * 2 / 3 : totalMaxMB;
+    // GLIDEPATH 0.5.3: ZEROED uses smaller 32 MB blocks (bump-allocated, never reused until empty):
+    // a single long-lived 64 KB buffer in a 128-256 MB block stranded 700+ MB of dead VRAM in RE4.
+    // 32 MB still fits every resource up to 16 MB while cutting stranded VRAM 4x-8x and recycling fast.
+    int zeroedBlockMB = g_cfg.blockMB < 32 ? g_cfg.blockMB : 32;
     struct { const char* name; D3D12_HEAP_TYPE type; D3D12_HEAP_FLAGS flags; int blockMB, maxMB, prewarm; } def[POOL_COUNT] = {
         { "DEFAULT",  D3D12_HEAP_TYPE_DEFAULT,  D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
           g_cfg.blockMB, defaultMaxMB, g_cfg.prewarmBlocks },
@@ -1396,9 +1479,9 @@ static void SubSetupPools()
           g_cfg.hostBlockMB, g_cfg.maxHostPoolMB, 1 },
         { "READBACK", D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED | D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
           g_cfg.hostBlockMB, g_cfg.maxHostPoolMB, 1 },
-        // GLIDEPATH: zero-filled blocks (no CREATE_NOT_ZEROED); half the DEFAULT cap; nothing unless [Fix] SuballocateZeroed
+        // GLIDEPATH: zero-filled blocks (no CREATE_NOT_ZEROED); one third of total GPU cap; nothing unless [Fix] SuballocateZeroed
         { "ZEROED",   D3D12_HEAP_TYPE_DEFAULT,  D3D12_HEAP_FLAG_NONE,
-          g_cfg.blockMB, g_cfg.subZeroed ? totalMaxMB - defaultMaxMB : 0, g_cfg.subZeroed ? 1 : 0 },
+          zeroedBlockMB, g_cfg.subZeroed ? totalMaxMB - defaultMaxMB : 0, g_cfg.subZeroed ? 2 : 0 },
         // GLIDEPATH: the same for zero-filled CPU-visible upload buffers (RE4 makes these mid-play)
         { "ZUPLOAD",  D3D12_HEAP_TYPE_UPLOAD,   D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
           g_cfg.hostBlockMB, g_cfg.subZeroed ? g_cfg.maxHostPoolMB / 2 : 0, g_cfg.subZeroed ? 1 : 0 },
@@ -1473,17 +1556,24 @@ static LONG64 SubDeadPages(const SubPool& p)
 }
 static SubBlock* SubGrow(SubPool& p, const char* why)
 {
-    if (SubIsZeroed(&p) && p.count >= 2)
+    if (SubIsZeroed(&p) && p.count >= 4)
     {
         LONG64 dead = g_subDead[&p - g_sub.pools], total = p.totalPages;
-        if (dead * 2 > total)   // 0.4.4: over half of it dead - new requests go the game's way until blocks empty
+        bool tight = false;
+        DXGI_QUERY_VIDEO_MEMORY_INFO m = {};
+        if (MemoryInfo(p.type == D3D12_HEAP_TYPE_DEFAULT, m) && m.Budget)
+            tight = m.CurrentUsage > (UINT64)(m.Budget * 0.65);
+        else
+            tight = p.count >= p.maxBlocks / 2;
+        static volatile LONG said = 0;
+        if (tight && dead * 2 > total)   // over half dead under VRAM pressure - new requests go the game's way until blocks empty
         {
-            static volatile LONG said = 0;
             if (!InterlockedExchange(&said, 1))
-                Log2("SUB: ZEROED pool not growing - %.0f of its %.0f MB are freed but not reusable yet; new zero-filled resources are made the normal way",
-                     PoolMB(dead), PoolMB(total));
+                Log2("SUB: %s pool not growing - %.0f of its %.0f MB are freed but not reusable yet; new zero-filled resources are made the normal way",
+                     p.name, PoolMB(dead), PoolMB(total));
             return NULL;
         }
+        else InterlockedExchange(&said, 0);
     }
     if (!SubBudgetRoom(p))
     {
@@ -1608,17 +1698,31 @@ static bool SubAllocFrom(SubPool& p, UINT n, SubSlot& out, ID3D12Heap*& heap)
     return ok;
 }
 
+static LONG64 SubTargetFreePages(const SubPool& p)
+{
+    LONG64 one = (LONG64)(p.blockBytes / SUB_PAGE);
+    return (&p == &g_sub.pools[POOL_ZEROED]) ? one * 2 : one;
+}
+
 static bool SubAlloc(SubPool& p, UINT64 bytes, SubSlot& out, ID3D12Heap*& heap)
 {
     UINT n = (UINT)((bytes + SUB_PAGE - 1) / SUB_PAGE);
     bool ok = SubAllocFrom(p, n, out, heap);
     if (!ok)
     {
-        if (p.count >= p.maxBlocks) { InterlockedIncrement(&g_sub.capped); return false; }
-        ok = SubGrow(p, "ran dry mid-burst") && SubAllocFrom(p, n, out, heap);
+        // Serialize synchronous growth per pool so multiple threads hitting an empty pool
+        // mid-burst add ONE block instead of stampeding 8 concurrent CreateHeap calls.
+        AcquireSRWLockExclusive(&p.growLock);
+        ok = SubAllocFrom(p, n, out, heap);
+        if (!ok)
+        {
+            if (p.count >= p.maxBlocks) { ReleaseSRWLockExclusive(&p.growLock); InterlockedIncrement(&g_sub.capped); return false; }
+            ok = SubGrow(p, "ran dry mid-burst") && SubAllocFrom(p, n, out, heap);
+        }
+        ReleaseSRWLockExclusive(&p.growLock);
     }
-    if (p.freePages < (LONG64)(p.blockBytes / SUB_PAGE) && p.count < p.maxBlocks && g_sub.growEvent)
-        SetEvent(g_sub.growEvent);   // keep a block's worth free ahead of the next burst
+    if (p.freePages < SubTargetFreePages(p) && p.count < p.maxBlocks && g_sub.growEvent)
+        SetEvent(g_sub.growEvent);   // keep free headroom ahead of the next burst
     return ok;
 }
 // Under the lock: count one resident's priority in (d = 1) or out (d = -1); 0 = never set.
@@ -1806,7 +1910,7 @@ static void SubGiveBack(SubPool& p)
     }
     if (zeroed) InterlockedExchange64(&g_subDead[&p - g_sub.pools], SubDeadPages(p));
     ReleaseSRWLockExclusive(&g_sub.lock);
-    int idleGive = (!zeroed && emptyNow > 1) ? (idleOld < emptyNow - 1 ? idleOld : emptyNow - 1) : 0;
+    int idleGive = (emptyNow > 1) ? (idleOld < emptyNow - 1 ? idleOld : emptyNow - 1) : 0;
     if (!off && !tight && !zeroed && !idleGive) return;
     ID3D12Heap* heaps[SUB_MAX_BLOCKS];
     int n = 0, recycled = 0;
@@ -1888,8 +1992,15 @@ static DWORD WINAPI SubGrowThread(LPVOID)
         {
             SubPool& p = g_sub.pools[i];
             while (g_sub.on && g_sub.dev && p.count < p.maxBlocks && !(g_pt.v && g_pt.v->noGrower) &&   // dev: not while retired
-                   p.freePages < (LONG64)(p.blockBytes / SUB_PAGE))
-                if (!SubGrow(p, "ahead of need")) break;
+                   p.freePages < SubTargetFreePages(p))
+            {
+                AcquireSRWLockExclusive(&p.growLock);
+                bool grew = (g_sub.on && g_sub.dev && p.count < p.maxBlocks &&
+                             p.freePages < SubTargetFreePages(p))
+                            ? (SubGrow(p, "ahead of need") != NULL) : false;
+                ReleaseSRWLockExclusive(&p.growLock);
+                if (!grew) break;
+            }
         }
     }
 }
@@ -3169,10 +3280,19 @@ static void PresentHookCheck()
     }
 }
 
+static volatile LONG g_gameQueues = 0;   // real command queues created by the game (not Glidepath's probe queue)
+
 static DWORD WINAPI PresentHookThread(LPVOID param)
 {
     ID3D12Device* dev = (ID3D12Device*)param;
     const char* fail = NULL;
+    // Wait until the game creates its first real command queue (not a throwaway FindAdapter
+    // probe device), so we never create swapchains, suspend threads for Present hooks, or
+    // prewarm VRAM heaps while Unreal Engine is still probing adapters.
+    {
+        int waited = 0;
+        while (!g_gameQueues && waited < 10000) { Sleep(20); waited += 20; }
+    }
     // GLIDEPATH: with LoadD3D12Early = 0 (a mod that is d3d12.dll, wrapping the device and
     // hooking swap chain creation - RE4RS / Streamline in RE4), the probe swap chain waits
     // until the game is rendering: made while the game was still setting its device up, it
@@ -3933,6 +4053,8 @@ static void NoteQueue(ID3D12Device* dev, const D3D12_COMMAND_QUEUE_DESC* d, void
     ID3D12CommandQueue* queue = NULL;
     if (!t_probeQueue && SUCCEEDED(((IUnknown*)q)->QueryInterface(IID_PPV_ARGS(&queue))))
     {
+        InterlockedIncrement(&g_gameQueues);
+        PsoGameQueueReady();
         SubWatchQueue(dev, queue);
         queue->Release();
     }
@@ -4941,6 +5063,7 @@ static void PatchDevice(ID3D12Device* dev, const char* how)
     // GLIDEPATH: the pipeline preload starts as soon as the device is there
     if (o_CPS && o_CRS) PsoDeviceReady(dev, o_CPS, o_CRS);
     else Log("SHADERS: CreatePipelineState or CreateRootSignature not hooked - no recording or preload");
+    if (strncmp(how, "fallback", 8) == 0) { InterlockedIncrement(&g_gameQueues); PsoGameQueueReady(); }
 
     dev->AddRef();
     HANDLE t = CreateThread(NULL, 0, PresentHookThread, dev, 0, NULL);
